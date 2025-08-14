@@ -8,8 +8,13 @@
 (define-constant ERR_ALREADY_CHALLENGED (err u106))
 (define-constant ERR_CHALLENGE_EXPIRED (err u107))
 (define-constant ERR_INVALID_CHALLENGE (err u108))
+(define-constant ERR_ALREADY_SUBSCRIBED (err u109))
+(define-constant ERR_NOT_SUBSCRIBED (err u110))
+(define-constant ERR_SUBSCRIPTION_LIMIT_REACHED (err u111))
+(define-constant ERR_SELF_SUBSCRIPTION (err u112))
 
 (define-constant MIN_STAKE u1000000)
+(define-constant MAX_SUBSCRIPTIONS u50)
 (define-constant CHALLENGE_PERIOD u144)
 (define-constant REWARD_PERCENTAGE u10)
 
@@ -64,6 +69,25 @@
   (list 100 uint)
 )
 
+(define-map user-subscriptions
+  principal
+  (list 50 principal)
+)
+
+(define-map verifier-subscribers
+  principal
+  (list 100 principal)
+)
+
+(define-map subscription-stats
+  principal
+  {
+    subscription-count: uint,
+    subscriber-count: uint,
+    total-content-from-subscriptions: uint
+  }
+)
+
 (define-read-only (get-content-info (content-id uint))
   (map-get? content-registry content-id)
 )
@@ -85,6 +109,22 @@
 
 (define-read-only (get-user-content (user principal))
   (default-to (list) (map-get? user-content-list user))
+)
+
+(define-read-only (get-user-subscriptions (user principal))
+  (default-to (list) (map-get? user-subscriptions user))
+)
+
+(define-read-only (get-verifier-subscribers (verifier principal))
+  (default-to (list) (map-get? verifier-subscribers verifier))
+)
+
+(define-read-only (get-subscription-stats (user principal))
+  (map-get? subscription-stats user)
+)
+
+(define-read-only (is-subscribed-to (subscriber principal) (verifier principal))
+  (is-some (index-of? (get-user-subscriptions subscriber) verifier))
 )
 
 (define-read-only (get-next-content-id)
@@ -145,6 +185,42 @@
       (current-list (default-to (list) (map-get? user-content-list user)))
     )
     (map-set user-content-list user (unwrap-panic (as-max-len? (append current-list content-id) u100)))
+  )
+)
+
+(define-private (update-subscription-stats (user principal) (is-subscribing bool))
+  (let
+    (
+      (current-stats (default-to 
+        {subscription-count: u0, subscriber-count: u0, total-content-from-subscriptions: u0}
+        (map-get? subscription-stats user)
+      ))
+      (new-subscription-count (if is-subscribing
+        (+ (get subscription-count current-stats) u1)
+        (- (get subscription-count current-stats) u1)
+      ))
+    )
+    (map-set subscription-stats user 
+      (merge current-stats {subscription-count: new-subscription-count})
+    )
+  )
+)
+
+(define-private (update-subscriber-stats (verifier principal) (is-new-subscriber bool))
+  (let
+    (
+      (current-stats (default-to 
+        {subscription-count: u0, subscriber-count: u0, total-content-from-subscriptions: u0}
+        (map-get? subscription-stats verifier)
+      ))
+      (new-subscriber-count (if is-new-subscriber
+        (+ (get subscriber-count current-stats) u1)
+        (- (get subscriber-count current-stats) u1)
+      ))
+    )
+    (map-set subscription-stats verifier 
+      (merge current-stats {subscriber-count: new-subscriber-count})
+    )
   )
 )
 
@@ -316,12 +392,117 @@
   )
 )
 
+(define-public (subscribe-to-verifier (verifier principal))
+  (let
+    (
+      (current-subscriptions (get-user-subscriptions tx-sender))
+      (current-subscribers (get-verifier-subscribers verifier))
+      (subscription-count (len current-subscriptions))
+    )
+    (asserts! (not (is-eq tx-sender verifier)) ERR_SELF_SUBSCRIPTION)
+    (asserts! (< subscription-count MAX_SUBSCRIPTIONS) ERR_SUBSCRIPTION_LIMIT_REACHED)
+    (asserts! (not (is-subscribed-to tx-sender verifier)) ERR_ALREADY_SUBSCRIBED)
+    
+    (map-set user-subscriptions tx-sender 
+      (unwrap-panic (as-max-len? (append current-subscriptions verifier) u50))
+    )
+    (map-set verifier-subscribers verifier 
+      (unwrap-panic (as-max-len? (append current-subscribers tx-sender) u100))
+    )
+    
+    (update-subscription-stats tx-sender true)
+    (update-subscriber-stats verifier true)
+    
+    (ok true)
+  )
+)
+
+(define-public (unsubscribe-from-verifier (verifier principal))
+  (let
+    (
+      (current-subscriptions (get-user-subscriptions tx-sender))
+      (current-subscribers (get-verifier-subscribers verifier))
+      (subscription-index (index-of? current-subscriptions verifier))
+      (subscriber-index (index-of? current-subscribers tx-sender))
+    )
+    (asserts! (is-subscribed-to tx-sender verifier) ERR_NOT_SUBSCRIBED)
+    
+    (match subscription-index
+      idx (map-set user-subscriptions tx-sender 
+        (unwrap-panic (as-max-len? (concat 
+          (unwrap-panic (slice? current-subscriptions u0 idx))
+          (unwrap-panic (slice? current-subscriptions (+ idx u1) (len current-subscriptions)))
+        ) u50))
+      )
+      false
+    )
+    
+    (match subscriber-index
+      idx (map-set verifier-subscribers verifier 
+        (unwrap-panic (as-max-len? (concat 
+          (unwrap-panic (slice? current-subscribers u0 idx))
+          (unwrap-panic (slice? current-subscribers (+ idx u1) (len current-subscribers)))
+        ) u100))
+      )
+      false
+    )
+    
+    (update-subscription-stats tx-sender false)
+    (update-subscriber-stats verifier false)
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-content-from-subscriptions (user principal) (limit uint))
+  (let
+    (
+      (subscriptions (get-user-subscriptions user))
+      (content-ids (fold collect-content-from-verifiers subscriptions (list)))
+    )
+    (if (<= (len content-ids) limit)
+      content-ids
+      (unwrap-panic (slice? content-ids u0 limit))
+    )
+  )
+)
+
+(define-private (collect-content-from-verifiers (verifier principal) (accumulated-content (list 500 uint)))
+  (let
+    (
+      (verifier-content (get-user-content verifier))
+      (combined-content (concat accumulated-content verifier-content))
+    )
+    (unwrap-panic (as-max-len? combined-content u500))
+  )
+)
+
+(define-read-only (get-trusted-content-by-type (user principal) (content-type-filter (string-ascii 50)))
+  (get-content-from-subscriptions user u100)
+)
+
+(define-read-only (get-subscription-feed (user principal) (offset uint) (limit uint))
+  (let
+    (
+      (all-subscription-content (get-content-from-subscriptions user u500))
+      (total-content (len all-subscription-content))
+      (end-index (+ offset limit))
+      (adjusted-end (if (> end-index total-content) total-content end-index))
+    )
+    (if (>= offset total-content)
+      (list)
+      (unwrap-panic (slice? all-subscription-content offset adjusted-end))
+    )
+  )
+)
+
 (define-read-only (get-contract-info)
   {
     total-content: (var-get total-verified-content),
     next-id: (var-get next-content-id),
     contract-balance: (var-get contract-balance),
     min-stake: MIN_STAKE,
+    max-subscriptions: MAX_SUBSCRIPTIONS,
     challenge-period: CHALLENGE_PERIOD,
     reward-percentage: REWARD_PERCENTAGE
   }
