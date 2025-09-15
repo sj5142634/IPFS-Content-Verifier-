@@ -12,8 +12,15 @@
 (define-constant ERR_NOT_SUBSCRIBED (err u110))
 (define-constant ERR_SUBSCRIPTION_LIMIT_REACHED (err u111))
 (define-constant ERR_SELF_SUBSCRIPTION (err u112))
+(define-constant ERR_CONTENT_EXPIRED (err u113))
+(define-constant ERR_RENEWAL_TOO_EARLY (err u114))
+(define-constant ERR_INSUFFICIENT_RENEWAL_FEE (err u115))
+(define-constant ERR_GRACE_PERIOD_EXPIRED (err u116))
 
 (define-constant MIN_STAKE u1000000)
+(define-constant CONTENT_DURATION u1008)
+(define-constant RENEWAL_FEE_PERCENTAGE u20)
+(define-constant GRACE_PERIOD u144)
 (define-constant MAX_SUBSCRIPTIONS u50)
 (define-constant CHALLENGE_PERIOD u144)
 (define-constant REWARD_PERCENTAGE u10)
@@ -32,7 +39,10 @@
     verification-time: uint,
     stake-amount: uint,
     challenge-count: uint,
-    is-active: bool
+    is-active: bool,
+    expiration-height: uint,
+    renewal-count: uint,
+    last-renewal-height: uint
   }
 )
 
@@ -125,6 +135,49 @@
 
 (define-read-only (is-subscribed-to (subscriber principal) (verifier principal))
   (is-some (index-of? (get-user-subscriptions subscriber) verifier))
+)
+
+(define-read-only (is-content-expired (content-id uint))
+  (match (get-content-info content-id)
+    content-data (> stacks-block-height (get expiration-height content-data))
+    true
+  )
+)
+
+(define-read-only (is-in-grace-period (content-id uint))
+  (match (get-content-info content-id)
+    content-data 
+      (let
+        (
+          (expiration (get expiration-height content-data))
+          (grace-end (+ expiration GRACE_PERIOD))
+        )
+        (and 
+          (> stacks-block-height expiration)
+          (<= stacks-block-height grace-end)
+        )
+      )
+    false
+  )
+)
+
+(define-read-only (get-renewal-fee (content-id uint))
+  (match (get-content-info content-id)
+    content-data 
+      (/ (* (get stake-amount content-data) RENEWAL_FEE_PERCENTAGE) u100)
+    u0
+  )
+)
+
+(define-read-only (blocks-until-expiration (content-id uint))
+  (match (get-content-info content-id)
+    content-data
+      (if (> stacks-block-height (get expiration-height content-data))
+        u0
+        (- (get expiration-height content-data) stacks-block-height)
+      )
+    u0
+  )
 )
 
 (define-read-only (get-next-content-id)
@@ -250,7 +303,10 @@
       verification-time: verification-time,
       stake-amount: stake-amount,
       challenge-count: u0,
-      is-active: true
+      is-active: true,
+      expiration-height: (+ verification-time CONTENT_DURATION),
+      renewal-count: u0,
+      last-renewal-height: u0
     })
     
     (map-set content-hash-lookup ipfs-hash content-id)
@@ -496,12 +552,134 @@
   )
 )
 
+(define-public (renew-content (content-id uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (renewal-fee (get-renewal-fee content-id))
+      (current-height stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender (get verifier content-info)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active content-info) ERR_NOT_FOUND)
+    (asserts! (or 
+      (is-content-expired content-id) 
+      (is-in-grace-period content-id)
+      (< (blocks-until-expiration content-id) u144)
+    ) ERR_RENEWAL_TOO_EARLY)
+    (asserts! (>= renewal-fee MIN_STAKE) ERR_INSUFFICIENT_RENEWAL_FEE)
+    
+    (if (> current-height (+ (get expiration-height content-info) GRACE_PERIOD))
+      (asserts! false ERR_GRACE_PERIOD_EXPIRED)
+      true
+    )
+    
+    (try! (stx-transfer? renewal-fee tx-sender (as-contract tx-sender)))
+    
+    (let
+      (
+        (new-expiration (+ current-height CONTENT_DURATION))
+        (new-renewal-count (+ (get renewal-count content-info) u1))
+      )
+      (map-set content-registry content-id 
+        (merge content-info {
+          expiration-height: new-expiration,
+          renewal-count: new-renewal-count,
+          last-renewal-height: current-height,
+          is-active: true
+        })
+      )
+      
+      (var-set contract-balance (+ (var-get contract-balance) renewal-fee))
+      
+      (ok new-expiration)
+    )
+  )
+)
+
+(define-public (batch-renew-content (content-ids (list 10 uint)))
+  (let
+    (
+      (results (map renew-single-content content-ids))
+      (successful-renewals (len (filter is-renewal-success results)))
+    )
+    (ok successful-renewals)
+  )
+)
+
+(define-private (renew-single-content (content-id uint))
+  (match (renew-content content-id)
+    success-value {success: true, content-id: content-id}
+    error-value {success: false, content-id: content-id}
+  )
+)
+
+(define-private (is-renewal-success (result {success: bool, content-id: uint}))
+  (get success result)
+)
+
+(define-public (expire-content (content-id uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (current-height stacks-block-height)
+      (grace-deadline (+ (get expiration-height content-info) GRACE_PERIOD))
+    )
+    (asserts! (> current-height grace-deadline) ERR_GRACE_PERIOD_EXPIRED)
+    
+    (map-set content-registry content-id 
+      (merge content-info {is-active: false})
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-expired-content (limit uint))
+  (let
+    (
+      (current-height stacks-block-height)
+      (all-content-ids (generate-content-id-list (var-get next-content-id)))
+      (expired-content (fold check-content-expiration all-content-ids (list)))
+    )
+    (if (<= (len expired-content) limit)
+      expired-content
+      (unwrap-panic (slice? expired-content u0 limit))
+    )
+  )
+)
+
+(define-private (generate-content-id-list (max-id uint))
+  (let
+    (
+      (id-list (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))
+    )
+    (if (> max-id u10)
+      (concat id-list (list u11 u12 u13 u14 u15 u16 u17 u18 u19 u20))
+      id-list
+    )
+  )
+)
+
+(define-private (check-content-expiration (content-id uint) (acc (list 100 uint)))
+  (if (and 
+    (< content-id (var-get next-content-id))
+    (is-content-expired content-id)
+    (not (is-in-grace-period content-id))
+  )
+    (unwrap-panic (as-max-len? (append acc content-id) u100))
+    acc
+  )
+)
+
 (define-read-only (get-contract-info)
   {
     total-content: (var-get total-verified-content),
     next-id: (var-get next-content-id),
     contract-balance: (var-get contract-balance),
     min-stake: MIN_STAKE,
+    content-duration: CONTENT_DURATION,
+    renewal-fee-percentage: RENEWAL_FEE_PERCENTAGE,
+    grace-period: GRACE_PERIOD,
     max-subscriptions: MAX_SUBSCRIPTIONS,
     challenge-period: CHALLENGE_PERIOD,
     reward-percentage: REWARD_PERCENTAGE
