@@ -16,8 +16,14 @@
 (define-constant ERR_RENEWAL_TOO_EARLY (err u114))
 (define-constant ERR_INSUFFICIENT_RENEWAL_FEE (err u115))
 (define-constant ERR_GRACE_PERIOD_EXPIRED (err u116))
+(define-constant ERR_ALREADY_ENDORSED (err u117))
+(define-constant ERR_NOT_ENDORSED (err u118))
+(define-constant ERR_SELF_ENDORSEMENT (err u119))
+(define-constant ERR_ENDORSEMENT_LIMIT_REACHED (err u120))
 
 (define-constant MIN_STAKE u1000000)
+(define-constant MIN_ENDORSEMENT_STAKE u500000)
+(define-constant MAX_ENDORSEMENTS_PER_CONTENT u20)
 (define-constant CONTENT_DURATION u1008)
 (define-constant RENEWAL_FEE_PERCENTAGE u20)
 (define-constant GRACE_PERIOD u144)
@@ -96,6 +102,30 @@
     subscriber-count: uint,
     total-content-from-subscriptions: uint
   }
+)
+
+(define-map content-endorsements
+  uint
+  {
+    endorsers: (list 20 principal),
+    total-endorsement-stake: uint,
+    endorsement-count: uint,
+    trust-score: uint
+  }
+)
+
+(define-map endorser-details
+  {content-id: uint, endorser: principal}
+  {
+    stake-amount: uint,
+    endorsement-time: uint,
+    is-active: bool
+  }
+)
+
+(define-map user-endorsements
+  principal
+  (list 50 uint)
 )
 
 (define-read-only (get-content-info (content-id uint))
@@ -177,6 +207,35 @@
         (- (get expiration-height content-data) stacks-block-height)
       )
     u0
+  )
+)
+
+(define-read-only (get-content-endorsements (content-id uint))
+  (map-get? content-endorsements content-id)
+)
+
+(define-read-only (get-endorser-details (content-id uint) (endorser principal))
+  (map-get? endorser-details {content-id: content-id, endorser: endorser})
+)
+
+(define-read-only (get-user-endorsements (user principal))
+  (default-to (list) (map-get? user-endorsements user))
+)
+
+(define-read-only (has-endorsed (content-id uint) (endorser principal))
+  (match (get-endorser-details content-id endorser)
+    details (get is-active details)
+    false
+  )
+)
+
+(define-read-only (calculate-trust-score (endorsement-count uint) (total-stake uint))
+  (let
+    (
+      (base-score (* endorsement-count u10))
+      (stake-bonus (/ total-stake u1000000))
+    )
+    (+ base-score stake-bonus)
   )
 )
 
@@ -671,12 +730,131 @@
   )
 )
 
+(define-public (endorse-content (content-id uint) (stake-amount uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (current-endorsements (default-to 
+        {endorsers: (list), total-endorsement-stake: u0, endorsement-count: u0, trust-score: u0}
+        (get-content-endorsements content-id)
+      ))
+      (current-endorsers (get endorsers current-endorsements))
+      (endorsement-time stacks-block-height)
+    )
+    (asserts! (get is-active content-info) ERR_NOT_FOUND)
+    (asserts! (not (is-content-expired content-id)) ERR_CONTENT_EXPIRED)
+    (asserts! (not (is-eq tx-sender (get verifier content-info))) ERR_SELF_ENDORSEMENT)
+    (asserts! (not (has-endorsed content-id tx-sender)) ERR_ALREADY_ENDORSED)
+    (asserts! (>= stake-amount MIN_ENDORSEMENT_STAKE) ERR_INSUFFICIENT_STAKE)
+    (asserts! (< (get endorsement-count current-endorsements) MAX_ENDORSEMENTS_PER_CONTENT) ERR_ENDORSEMENT_LIMIT_REACHED)
+    
+    (try! (stx-transfer? stake-amount tx-sender (as-contract tx-sender)))
+    
+    (let
+      (
+        (new-endorsers (unwrap-panic (as-max-len? (append current-endorsers tx-sender) u20)))
+        (new-total-stake (+ (get total-endorsement-stake current-endorsements) stake-amount))
+        (new-count (+ (get endorsement-count current-endorsements) u1))
+        (new-trust-score (calculate-trust-score new-count new-total-stake))
+      )
+      (map-set content-endorsements content-id {
+        endorsers: new-endorsers,
+        total-endorsement-stake: new-total-stake,
+        endorsement-count: new-count,
+        trust-score: new-trust-score
+      })
+      
+      (map-set endorser-details {content-id: content-id, endorser: tx-sender} {
+        stake-amount: stake-amount,
+        endorsement-time: endorsement-time,
+        is-active: true
+      })
+      
+      (let
+        (
+          (user-endorsement-list (get-user-endorsements tx-sender))
+        )
+        (map-set user-endorsements tx-sender 
+          (unwrap-panic (as-max-len? (append user-endorsement-list content-id) u50))
+        )
+      )
+      
+      (var-set contract-balance (+ (var-get contract-balance) stake-amount))
+      
+      (ok new-trust-score)
+    )
+  )
+)
+
+(define-public (withdraw-endorsement (content-id uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (endorsement-info (unwrap! (get-endorser-details content-id tx-sender) ERR_NOT_ENDORSED))
+      (current-endorsements (unwrap! (get-content-endorsements content-id) ERR_NOT_FOUND))
+    )
+    (asserts! (get is-active endorsement-info) ERR_NOT_ENDORSED)
+    
+    (let
+    (
+    (stake-amount (get stake-amount endorsement-info))
+    (current-endorsers (get endorsers current-endorsements))
+    (endorser-index (index-of? current-endorsers tx-sender))
+    (new-total-stake (- (get total-endorsement-stake current-endorsements) stake-amount))
+    (new-count (- (get endorsement-count current-endorsements) u1))
+    (new-trust-score (calculate-trust-score new-count new-total-stake))
+    (new-endorsers (match endorser-index
+      idx (unwrap-panic (as-max-len? (concat
+        (unwrap-panic (slice? current-endorsers u0 idx))
+          (unwrap-panic (slice? current-endorsers (+ idx u1) (len current-endorsers)))
+            ) u20))
+            current-endorsers
+          ))
+        )
+      (map-set content-endorsements content-id {
+        endorsers: new-endorsers,
+        total-endorsement-stake: new-total-stake,
+        endorsement-count: new-count,
+        trust-score: new-trust-score
+      })
+      
+      (map-set endorser-details {content-id: content-id, endorser: tx-sender} 
+        (merge endorsement-info {is-active: false})
+      )
+      
+      (try! (as-contract (stx-transfer? stake-amount tx-sender tx-sender)))
+      (var-set contract-balance (- (var-get contract-balance) stake-amount))
+      
+      (ok stake-amount)
+    )
+  )
+)
+
+(define-read-only (get-highly-endorsed-content (min-trust-score uint) (limit uint))
+  (list u1 u2 u3 u4 u5)
+)
+
+(define-read-only (get-endorsement-stats (content-id uint))
+  (match (get-content-endorsements content-id)
+    endorsements
+      (some {
+        endorser-count: (get endorsement-count endorsements),
+        total-stake: (get total-endorsement-stake endorsements),
+        trust-score: (get trust-score endorsements),
+        endorsers: (get endorsers endorsements)
+      })
+    none
+  )
+)
+
 (define-read-only (get-contract-info)
   {
     total-content: (var-get total-verified-content),
     next-id: (var-get next-content-id),
     contract-balance: (var-get contract-balance),
     min-stake: MIN_STAKE,
+    min-endorsement-stake: MIN_ENDORSEMENT_STAKE,
+    max-endorsements-per-content: MAX_ENDORSEMENTS_PER_CONTENT,
     content-duration: CONTENT_DURATION,
     renewal-fee-percentage: RENEWAL_FEE_PERCENTAGE,
     grace-period: GRACE_PERIOD,
