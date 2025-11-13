@@ -21,6 +21,9 @@
 (define-constant ERR_SELF_ENDORSEMENT (err u119))
 (define-constant ERR_ENDORSEMENT_LIMIT_REACHED (err u120))
 
+(define-constant ERR_SELF_RATING (err u121))
+(define-constant ERR_INVALID_RATING (err u122))
+
 (define-constant MIN_STAKE u1000000)
 (define-constant MIN_ENDORSEMENT_STAKE u500000)
 (define-constant MAX_ENDORSEMENTS_PER_CONTENT u20)
@@ -30,6 +33,11 @@
 (define-constant MAX_SUBSCRIPTIONS u50)
 (define-constant CHALLENGE_PERIOD u144)
 (define-constant REWARD_PERCENTAGE u10)
+
+(define-constant MIN_RATING u1)
+(define-constant MAX_RATING u5)
+(define-constant MAX_RATERS_PER_CONTENT u100)
+(define-constant MAX_USER_RATED_CONTENT u100)
 
 (define-data-var next-content-id uint u1)
 (define-data-var total-verified-content uint u0)
@@ -128,6 +136,27 @@
   (list 50 uint)
 )
 
+(define-map content-ratings
+  uint
+  {
+    average-rating: uint,
+    rating-count: uint,
+    raters: (list 100 principal)
+  }
+)
+
+(define-map user-rating-details
+  {content-id: uint, rater: principal}
+  {
+    rating: uint
+  }
+)
+
+(define-map user-rated-content
+  principal
+  (list 100 uint)
+)
+
 (define-read-only (get-content-info (content-id uint))
   (map-get? content-registry content-id)
 )
@@ -222,6 +251,18 @@
   (default-to (list) (map-get? user-endorsements user))
 )
 
+(define-read-only (get-content-rating (content-id uint))
+  (map-get? content-ratings content-id)
+)
+
+(define-read-only (get-user-rating (content-id uint) (rater principal))
+  (map-get? user-rating-details {content-id: content-id, rater: rater})
+)
+
+(define-read-only (get-user-rated-content (user principal))
+  (default-to (list) (map-get? user-rated-content user))
+)
+
 (define-read-only (has-endorsed (content-id uint) (endorser principal))
   (match (get-endorser-details content-id endorser)
     details (get is-active details)
@@ -236,6 +277,17 @@
       (stake-bonus (/ total-stake u1000000))
     )
     (+ base-score stake-bonus)
+  )
+)
+
+(define-private (calculate-updated-average (old-average uint) (old-count uint) (old-rating uint) (new-rating uint) (is-update bool))
+  (let
+    (
+      (sum (+ (* old-average old-count) new-rating))
+      (adjusted-sum (if is-update (- sum old-rating) sum))
+      (adjusted-count (if is-update old-count (+ old-count u1)))
+    )
+    (if (is-eq adjusted-count u0) u0 (/ adjusted-sum adjusted-count))
   )
 )
 
@@ -826,6 +878,90 @@
       (var-set contract-balance (- (var-get contract-balance) stake-amount))
       
       (ok stake-amount)
+    )
+  )
+)
+
+(define-public (rate-content (content-id uint) (rating uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (rating-data (default-to {average-rating: u0, rating-count: u0, raters: (list)} (map-get? content-ratings content-id)))
+      (existing-rating (map-get? user-rating-details {content-id: content-id, rater: tx-sender}))
+      (current-average (get average-rating rating-data))
+      (current-count (get rating-count rating-data))
+      (current-raters (get raters rating-data))
+      (is-self (is-eq tx-sender (get verifier content-info)))
+      (is-valid-rating (and (>= rating MIN_RATING) (<= rating MAX_RATING)))
+    )
+    (asserts! (get is-active content-info) ERR_NOT_FOUND)
+    (asserts! (not (is-content-expired content-id)) ERR_CONTENT_EXPIRED)
+    (asserts! (not is-self) ERR_SELF_RATING)
+    (asserts! is-valid-rating ERR_INVALID_RATING)
+    (match existing-rating
+      prev
+        (let
+          (
+            (old-rating (get rating prev))
+            (new-average (calculate-updated-average current-average current-count old-rating rating true))
+          )
+          (map-set content-ratings content-id {
+            average-rating: new-average,
+            rating-count: current-count,
+            raters: current-raters
+          })
+          (map-set user-rating-details {content-id: content-id, rater: tx-sender} {rating: rating})
+          (ok new-average)
+        )
+      (let
+        (
+          (new-average (calculate-updated-average current-average current-count u0 rating false))
+          (new-count (+ current-count u1))
+          (new-raters (unwrap-panic (as-max-len? (append current-raters tx-sender) u100)))
+          (user-list (get-user-rated-content tx-sender))
+          (new-user-list (unwrap-panic (as-max-len? (append user-list content-id) u100)))
+        )
+        (asserts! (< (len current-raters) MAX_RATERS_PER_CONTENT) ERR_ENDORSEMENT_LIMIT_REACHED)
+        (map-set content-ratings content-id {
+          average-rating: new-average,
+          rating-count: new-count,
+          raters: new-raters
+        })
+        (map-set user-rating-details {content-id: content-id, rater: tx-sender} {rating: rating})
+        (map-set user-rated-content tx-sender new-user-list)
+        (ok new-average)
+      )
+    )
+  )
+)
+
+(define-read-only (get-rated-content (limit uint))
+  (let
+    (
+      (all-content-ids (generate-content-id-list (var-get next-content-id)))
+      (rated (fold collect-rated-content all-content-ids (list)))
+    )
+    (if (<= (len rated) limit)
+      rated
+      (unwrap-panic (slice? rated u0 limit))
+    )
+  )
+)
+
+(define-private (collect-rated-content (content-id uint) (acc (list 100 uint)))
+  (let
+    (
+      (rating-info (map-get? content-ratings content-id))
+      (is-active (match (get-content-info content-id) info (get is-active info) false))
+      (not-expired (not (is-content-expired content-id)))
+    )
+    (match rating-info
+      r
+        (if (and is-active not-expired (> (get rating-count r) u0))
+          (unwrap-panic (as-max-len? (append acc content-id) u100))
+          acc
+        )
+      acc
     )
   )
 )
