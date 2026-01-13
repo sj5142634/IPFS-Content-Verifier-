@@ -23,6 +23,8 @@
 
 (define-constant ERR_SELF_RATING (err u121))
 (define-constant ERR_INVALID_RATING (err u122))
+(define-constant ERR_ALIAS_EXISTS (err u130))
+(define-constant ERR_ALIAS_UNAUTHORIZED (err u131))
 
 (define-constant MIN_STAKE u1000000)
 (define-constant MIN_ENDORSEMENT_STAKE u500000)
@@ -38,6 +40,7 @@
 (define-constant MAX_RATING u5)
 (define-constant MAX_RATERS_PER_CONTENT u100)
 (define-constant MAX_USER_RATED_CONTENT u100)
+(define-constant MAX_ALIAS_HISTORY u50)
 
 (define-data-var next-content-id uint u1)
 (define-data-var total-verified-content uint u0)
@@ -155,6 +158,20 @@
 (define-map user-rated-content
   principal
   (list 100 uint)
+)
+
+(define-map content-alias-registry
+  (string-ascii 30)
+  {
+    owner: principal,
+    current-content-id: uint,
+    history: (list 50 uint)
+  }
+)
+
+(define-map alias-owner-index
+  principal
+  (list 50 (string-ascii 30))
 )
 
 (define-read-only (get-content-info (content-id uint))
@@ -998,4 +1015,60 @@
     challenge-period: CHALLENGE_PERIOD,
     reward-percentage: REWARD_PERCENTAGE
   }
+)
+
+(define-read-only (get-alias-info (alias (string-ascii 30)))
+  (map-get? content-alias-registry alias)
+)
+
+(define-read-only (resolve-alias (alias (string-ascii 30)))
+  (match (map-get? content-alias-registry alias)
+    info (get-content-info (get current-content-id info))
+    none
+  )
+)
+
+(define-read-only (get-owner-aliases (owner principal))
+  (default-to (list) (map-get? alias-owner-index owner))
+)
+
+(define-public (set-content-alias (alias (string-ascii 30)) (content-id uint))
+  (let
+    (
+      (content-info (unwrap! (get-content-info content-id) ERR_NOT_FOUND))
+      (existing (map-get? content-alias-registry alias))
+      (owner-aliases (get-owner-aliases tx-sender))
+      (initial-history (list))
+    )
+    (asserts! (is-none existing) ERR_ALIAS_EXISTS)
+    (map-set content-alias-registry alias {
+      owner: tx-sender,
+      current-content-id: content-id,
+      history: (unwrap-panic (as-max-len? (append initial-history content-id) u50))
+    })
+    (map-set alias-owner-index tx-sender 
+      (unwrap-panic (as-max-len? (append owner-aliases alias) u50))
+    )
+    (ok content-id)
+  )
+)
+
+(define-public (update-content-alias (alias (string-ascii 30)) (new-content-id uint))
+  (let
+    (
+      (alias-data (unwrap! (map-get? content-alias-registry alias) ERR_NOT_FOUND))
+      (content-info (unwrap! (get-content-info new-content-id) ERR_NOT_FOUND))
+      (owner (get owner alias-data))
+      (current (get current-content-id alias-data))
+      (history (get history alias-data))
+      (new-history (unwrap-panic (as-max-len? (append history current) u50)))
+    )
+    (asserts! (is-eq tx-sender owner) ERR_ALIAS_UNAUTHORIZED)
+    (map-set content-alias-registry alias {
+      owner: owner,
+      current-content-id: new-content-id,
+      history: new-history
+    })
+    (ok new-content-id)
+  )
 )
